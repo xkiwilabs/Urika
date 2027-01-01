@@ -116,6 +116,32 @@ OpenAI and Google don't have a per-provider `--test` flag today
 `urika run`; if the adapter can't authenticate the run fails
 loudly with the provider's own error string.
 
+## Using a Chat Completions gateway
+
+Install `urika[openai]`. In an **open** project, set
+`URIKA_CHAT_BASE_URL` to a trusted HTTPS API root and
+`URIKA_CHAT_API_KEY` to that service's key in the launching process.
+Choose a model with function calling and streaming support. For example,
+with `URIKA_CHAT_BASE_URL=https://openrouter.ai/api/v1`:
+
+```toml
+[runtime.models.advisor_agent]
+model = "openai-compatible/openai/gpt-5.4-mini"
+```
+
+Only the first prefix is removed. The SDK sends `openai/gpt-5.4-mini`
+to `/api/v1/chat/completions`. Leave the operation off the base URL.
+The key is separate from `OPENAI_API_KEY`. Do not put it in the project.
+Use one gateway per process. To revert, restore the original model and
+unset both variables.
+
+The gateway receives prompts and tool results. The project and role
+selectors reject this route in private and hybrid mode. OpenAI SDK tracing
+and SDK retries are disabled for this route. A failed request may still
+be billable. Urika records reported tokens, but has no price for custom
+model IDs. Session totals can therefore omit these charges. Check the
+gateway's usage report before relying on a budget.
+
 ## Mixing providers per agent role
 
 The model string itself is the provider selector — Urika routes

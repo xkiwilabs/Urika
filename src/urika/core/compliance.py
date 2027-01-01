@@ -277,6 +277,8 @@ def scrub_oauth_env(agent_env: Mapping[str, str] | None) -> dict[str, str]:
     returned.
     """
     out = dict(agent_env or {})
+    # A gateway key belongs to the SDK client, never to an agent's shell.
+    out.pop("URIKA_CHAT_API_KEY", None)
     subscription_mode = _get_anthropic_auth_preference() == "subscription"
     # OAuth/identity tokens: billing hygiene in api_key mode (default) —
     # zero them so a parent-shell OAuth token cannot silently route

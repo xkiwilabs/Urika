@@ -36,6 +36,7 @@ def runner_for(model: str) -> AgentRunner:
     * ``claude-*`` → :class:`~urika.agents.adapters.claude_sdk.ClaudeSDKRunner`
     * ``gpt-*`` / ``o3*`` / ``o4*`` / ``o5*`` →
       ``OpenAIAgentsRunner`` (ships in v0.7.0 Task 2.1)
+    * ``openai-compatible/<model>`` → ``CompatibleChatRunner``
     * ``gemini-*`` → ``GoogleADKRunner`` (ships in v0.7.0 Task 3.1)
 
     Anything else raises :class:`UnknownModelError`.
@@ -44,6 +45,10 @@ def runner_for(model: str) -> AgentRunner:
         from urika.agents.adapters.claude_sdk import ClaudeSDKRunner
 
         return ClaudeSDKRunner()
+    if model.startswith("openai-compatible/"):
+        from urika.agents.adapters.openai_agents import CompatibleChatRunner
+
+        return CompatibleChatRunner()
     if model.startswith(("gpt-", "o3", "o4", "o5")):
         from urika.agents.adapters.openai_agents import OpenAIAgentsRunner
 

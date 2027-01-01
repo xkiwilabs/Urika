@@ -38,8 +38,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from urika.agents.adapters._common import agent_stream_timeout, bash_timeout_seconds
 from urika.agents.config import AgentConfig
@@ -96,6 +98,7 @@ class OpenAIAgentsRunner(AgentRunner):
         config: AgentConfig,
         prompt: str,
         *,
+        chat_model: Any = None,
         on_message: Callable[..., Any] | None = None,
     ) -> AgentResult:
         """Real SDK call path — builds an Agent + Runner.run().
@@ -180,10 +183,15 @@ class OpenAIAgentsRunner(AgentRunner):
         }
         tools = [tools_by_name[n] for n in ToolRegistry.for_role(config.name)]
 
+        # Keep gateway prompts and tool outputs out of OpenAI tracing.
+        options = {}
+        if chat_model is not None:
+            options["run_config"] = openai_agents_sdk.RunConfig(tracing_disabled=True)
+
         agent = openai_agents_sdk.Agent(
             name=config.name,
             instructions=config.system_prompt,
-            model=config.model,
+            model=chat_model if chat_model is not None else config.model,
             tools=tools,
         )
         max_turns = config.max_turns
@@ -199,7 +207,7 @@ class OpenAIAgentsRunner(AgentRunner):
             # the same ``final_output`` / ``raw_responses`` once the
             # event stream is exhausted.
             streaming = openai_agents_sdk.Runner.run_streamed(
-                agent, prompt, max_turns=max_turns
+                agent, prompt, max_turns=max_turns, **options
             )
             async for event in streaming.stream_events():
                 try:
@@ -222,7 +230,9 @@ class OpenAIAgentsRunner(AgentRunner):
                 )
             else:
                 result = await asyncio.wait_for(
-                    openai_agents_sdk.Runner.run(agent, prompt, max_turns=max_turns),
+                    openai_agents_sdk.Runner.run(
+                        agent, prompt, max_turns=max_turns, **options
+                    ),
                     timeout=_stream_timeout,
                 )
         except asyncio.TimeoutError:
@@ -239,7 +249,7 @@ class OpenAIAgentsRunner(AgentRunner):
                 model=model_name,
                 tokens_in=0,
                 tokens_out=0,
-                cost_usd=cost_for(model_name, 0, 0),
+                cost_usd=None if chat_model is not None else cost_for(model_name, 0, 0),
             )
         except Exception as exc:  # noqa: BLE001 — SDK boundary
             # The openai-agents SDK exposes per-response usage (via
@@ -256,12 +266,16 @@ class OpenAIAgentsRunner(AgentRunner):
                 messages=[],
                 text_output="",
                 session_id="",
-                error=str(exc),
+                error=(
+                    f"Chat Completions request failed ({type(exc).__name__})"
+                    if chat_model is not None
+                    else str(exc)
+                ),
                 error_category=classify_error(str(exc)),
                 model=model_name,
                 tokens_in=0,
                 tokens_out=0,
-                cost_usd=cost_for(model_name, 0, 0),
+                cost_usd=None if chat_model is not None else cost_for(model_name, 0, 0),
             )
 
         # Usage lives on the per-model-response objects, NOT on
@@ -276,7 +290,8 @@ class OpenAIAgentsRunner(AgentRunner):
             if usage is not None:
                 in_tok += int(getattr(usage, "input_tokens", 0) or 0)
                 out_tok += int(getattr(usage, "output_tokens", 0) or 0)
-        cost = cost_for(model_name, in_tok, out_tok)
+        # Gateway rates may differ even when the upstream model ID is identical.
+        cost = None if chat_model is not None else cost_for(model_name, in_tok, out_tok)
 
         return AgentResult(
             success=True,
@@ -288,3 +303,87 @@ class OpenAIAgentsRunner(AgentRunner):
             cost_usd=cost,
             model=model_name,
         )
+
+
+class CompatibleChatRunner(OpenAIAgentsRunner):
+    """Opt in to Chat Completions without changing the process-wide SDK client."""
+
+    @classmethod
+    def required_env(cls) -> tuple[str, ...]:
+        return ("URIKA_CHAT_BASE_URL", "URIKA_CHAT_API_KEY")
+
+    async def run(
+        self,
+        config: AgentConfig,
+        prompt: str,
+        *,
+        on_message: Callable[..., Any] | None = None,
+    ) -> AgentResult:
+        name = (config.model or "").strip()
+
+        def invalid(reason: str) -> AgentResult:
+            return AgentResult(
+                success=False,
+                messages=[],
+                text_output="",
+                session_id="",
+                model=name,
+                error=reason,
+                error_category="config",
+            )
+
+        if (config.env or {}).get("ANTHROPIC_BASE_URL"):
+            return invalid(
+                "Cannot override a named privacy endpoint with a chat gateway."
+            )
+        prefix, _, model = name.partition("/")
+        if prefix != "openai-compatible" or not model.strip():
+            return invalid("Specify openai-compatible/<model>.")
+        base = os.environ.get("URIKA_CHAT_BASE_URL", "").strip()
+        key = os.environ.get("URIKA_CHAT_API_KEY", "").strip()
+        if not base or not key:
+            return invalid("Set both URIKA_CHAT_BASE_URL and URIKA_CHAT_API_KEY.")
+        try:
+            url = urlsplit(base)
+            if url.port == 0 or any(c.isspace() for c in base):
+                return invalid("Invalid URIKA_CHAT_BASE_URL.")
+            if (
+                url.scheme != "https"
+                or not url.hostname
+                or url.username is not None
+                or url.query
+                or url.fragment
+                or url.path.rstrip("/").endswith("/chat/completions")
+            ):
+                return invalid(
+                    "Use an HTTPS API root without credentials, query or operation."
+                )
+        except ValueError:
+            return invalid("Invalid URIKA_CHAT_BASE_URL.")
+        try:
+            from agents import OpenAIChatCompletionsModel
+            from openai import AsyncOpenAI, DefaultAsyncHttpxClient, OpenAIError
+        except ImportError:
+            return invalid("Install urika[openai] for Chat Completions.")
+
+        try:
+            async with DefaultAsyncHttpxClient(follow_redirects=False) as http:
+                client = AsyncOpenAI(
+                    api_key=key,
+                    base_url=base,
+                    max_retries=0,
+                    http_client=http,
+                )
+                client.organization = client.project = None
+                return await self._run_with_sdk(
+                    config,
+                    prompt,
+                    on_message=on_message,
+                    chat_model=OpenAIChatCompletionsModel(
+                        model=model, openai_client=client
+                    ),
+                )
+        except (TypeError, ValueError, OpenAIError) as exc:
+            return invalid(
+                f"Could not configure Chat Completions ({type(exc).__name__})."
+            )
