@@ -91,7 +91,7 @@ def _provider_extra_for_model(model: str) -> str:
     can't happen here since ``UnknownModelError`` was filtered
     upstream — defensive code path only).
     """
-    if model.startswith(("gpt-", "o3", "o4", "o5")):
+    if model.startswith(("gpt-", "o3", "o4", "o5", "openai-compatible/")):
         return "openai"
     if model.startswith("gemini-"):
         return "google"
@@ -103,7 +103,7 @@ def _provider_extra_for_model(model: str) -> str:
     return model
 
 
-def _resolve(model: str) -> AgentRunner:
+def _resolve(model: str, *, privacy_mode: str = "open") -> AgentRunner:
     """Route ``model`` to its adapter, with friendly errors.
 
     Internal helper. Public entry points (:func:`runner_for_project`
@@ -129,6 +129,12 @@ def _resolve(model: str) -> AgentRunner:
     from urika.agents.runner_registry import UnknownModelError, runner_for
 
     model = (model or "").strip()
+    if model.startswith("openai-compatible/") and privacy_mode != "open":
+        from urika.agents.config import MissingPrivateEndpointError
+
+        raise MissingPrivateEndpointError(
+            "An external Chat Completions gateway requires open privacy mode."
+        )
     if not model:
         return _default_runner()
     if model.startswith("claude-"):
@@ -195,7 +201,7 @@ def runner_for_project(project_path: Path | None) -> AgentRunner:
         )
         return _default_runner()
 
-    return _resolve(rc.model or "")
+    return _resolve(rc.model or "", privacy_mode=rc.privacy_mode)
 
 
 def runner_for_agent(agent_name: str, project_path: Path | None) -> AgentRunner:
@@ -231,4 +237,4 @@ def runner_for_agent(agent_name: str, project_path: Path | None) -> AgentRunner:
         return _default_runner()
 
     model = get_agent_model(agent_name, rc) or ""
-    return _resolve(model)
+    return _resolve(model, privacy_mode=rc.privacy_mode)
